@@ -38,7 +38,8 @@ class DesktopSession:
 
     def __init__(self, http: EcloudHttpUtil, instance_id: str,
                  machine_id: str = "", machine_name: str = "",
-                 ticket: str = ""):
+                 ticket: str = "", heartbeat=None,
+                 connect_list: list | None = None):
         self.http = http
         self.instance_id = instance_id
         self.machine_id = machine_id
@@ -48,9 +49,41 @@ class DesktopSession:
         self.last_error = ""
         self.last_error_code = ""
         self.last_error_token_expired = False
+        self.last_heartbeat_ok = None
+        self.last_heartbeat_error = ""
+        # 官方同款账号心跳 (recordDeviceInfo + updateSessionStatus)
+        self.heartbeat = heartbeat
+        self._connect_list = list(connect_list or [])
         # 会话标识（UUID，连接时生成，保活期间保持不变）
         self.connect_id = str(uuid.uuid4())
         self.login_uid = str(uuid.uuid4())
+
+    def heartbeat_login_session(self) -> bool:
+        """发送官方同款账号心跳 (updateSessionStatus)；失败只记录不抛。"""
+        try:
+            import session_heartbeat
+            if self.heartbeat is None:
+                self.heartbeat = session_heartbeat.SessionHeartbeat(
+                    self.http, connect_list=self._connect_list,
+                )
+            else:
+                self.heartbeat.attach(self.http)
+            self.heartbeat.beat()
+            if self.heartbeat.login_uid:
+                self.login_uid = self.heartbeat.login_uid
+            self.last_heartbeat_ok = True
+            self.last_heartbeat_error = ""
+            return True
+        except EcloudError as e:
+            self.last_heartbeat_ok = False
+            self.last_heartbeat_error = f"[{e.code}] {e.message}"
+            log.warning("官方账号心跳失败: %s", self.last_heartbeat_error)
+            return False
+        except Exception as e:  # noqa: BLE001
+            self.last_heartbeat_ok = False
+            self.last_heartbeat_error = f"{type(e).__name__}: {e}"
+            log.warning("官方账号心跳异常: %s", self.last_heartbeat_error)
+            return False
 
     def report_uptime(self) -> str:
         """
@@ -93,29 +126,38 @@ class DesktopSession:
         log.info("桌面 %s 运行时长: %s", self.instance_id[:16], uptime)
         return uptime
 
-    def register_session(self) -> str:
+    def register_session(self, status: str = "success",
+                         error_code: str = "", error_msg: str = "") -> str:
         """
         登记桌面会话（让服务端知道这个会话存在）。
-        抓包显示连接成功时调用一次。
+        抓包显示连接成功/失败时调用一次（官方 status=success|fail）。
 
         POST /session/machineConnect
-        {ticket, accessToken, machineId, machineName, status:success, flag:true,
-         clientConnectId, clientLoginUid}
+        {ticket, accessToken, machineId, machineName, status, flag:true,
+         errorCode, errorMsg, clientConnectId, clientLoginUid}
 
         返回 {connectId}。
         """
         if not self.ticket:
             log.warning("无 ticket，跳过 session 登记")
             return ""
-        resp = self.http.post(config.Endpoint.SESSION_MACHINE_CONNECT, {
+        client_login_uid = self.login_uid
+        if self.heartbeat is not None and getattr(self.heartbeat, "login_uid", ""):
+            client_login_uid = self.heartbeat.login_uid
+        payload = {
             "ticket": self.ticket,
             "machineId": self.machine_id,
             "machineName": self.machine_name,
-            "status": "success",
+            "status": status,
             "flag": True,
             "clientConnectId": self.connect_id,
-            "clientLoginUid": self.login_uid,
-        })
+            "clientLoginUid": client_login_uid,
+        }
+        # 官方成功报文不带 errorCode/errorMsg，失败(fail)才带
+        if error_code or error_msg or status != "success":
+            payload["errorCode"] = error_code
+            payload["errorMsg"] = error_msg
+        resp = self.http.post(config.Endpoint.SESSION_MACHINE_CONNECT, payload)
         if isinstance(resp, dict) and "connectId" in resp:
             self.connect_id = resp["connectId"]
             log.info("会话已登记: connectId=%s", self.connect_id)
@@ -124,10 +166,12 @@ class DesktopSession:
     def keepalive_once(self) -> bool:
         """
         执行一次桌面保活。
-        策略：report_uptime 为主（已验证有效），register_session 为辅。
+        策略：report_uptime 为主（已验证有效），随后发送官方同款账号心跳
+        (recordDeviceInfo + updateSessionStatus)；心跳失败不影响本轮判定。
         """
         try:
             self.report_uptime()
+            self.heartbeat_login_session()
             return True
         except EcloudError as e:
             self.last_error = f"[{e.code}] {e.message}"
@@ -165,7 +209,11 @@ def run_desktop_keepalive(http: EcloudHttpUtil, instance_id: str,
     :param max_rounds: 最大轮数（None=无限）
     :param relogin_fn: token 失效时的重新登录回调
     """
-    session = DesktopSession(http, instance_id, machine_id, ticket=ticket)
+    import session_heartbeat
+    hb = session_heartbeat.SessionHeartbeat(http)
+    session = DesktopSession(
+        http, instance_id, machine_id, ticket=ticket, heartbeat=hb,
+    )
 
     # 首次：尝试登记会话（可选）
     if ticket:
@@ -189,6 +237,7 @@ def run_desktop_keepalive(http: EcloudHttpUtil, instance_id: str,
                     token = relogin_fn()
                     if token:
                         http.set_token(token)
+                        hb.reset()
                         log.info("[%d] 已重新登录，继续保活", rounds)
                     else:
                         log.error("[%d] 重新登录失败，退出", rounds)

@@ -317,6 +317,8 @@ class AccountKeepaliveManager:
         # fresh start()'s Event and keep looping.
         if stop_ev is None:
             stop_ev = self._stop_event
+        import session_heartbeat
+        hb = session_heartbeat.SessionHeartbeat(http)
         while not stop_ev.is_set():
             with self._lock:
                 self._rounds += 1
@@ -349,6 +351,7 @@ class AccountKeepaliveManager:
                             token = relogin_fn()
                             if token:
                                 http.set_token(token)
+                                hb.reset()
                                 self._log("INFO", "重新登录成功，立即重试账号保活")
                                 try:
                                     ok2 = account_keepalive.keepalive_probe(http).ok
@@ -376,6 +379,7 @@ class AccountKeepaliveManager:
                         token = relogin_fn()
                         if token:
                             http.set_token(token)
+                            hb.reset()
                             self._log("INFO", "重新登录成功，立即重试账号保活")
                             try:
                                 ok2 = account_keepalive.keepalive_once(http)
@@ -398,6 +402,24 @@ class AccountKeepaliveManager:
                 msg = _safe_public_err(str(e))
                 self._record_error(msg)
                 self._log("ERROR", f"[{current_round}] 账号保活异常: {msg}")
+
+            # 官方同款账号心跳: recordDeviceInfo 一次 + 每轮 updateSessionStatus
+            try:
+                if not hb.login_uid:
+                    hb.register()
+                    self._log(
+                        "INFO",
+                        f"[{current_round}] 官方账号心跳已登记 "
+                        f"interval={hb.interval}s",
+                    )
+                hb.beat()
+                self._log("INFO", f"[{current_round}] 官方账号心跳成功")
+            except Exception as hb_ex:
+                self._log(
+                    "WARN",
+                    f"[{current_round}] 官方账号心跳失败: "
+                    f"{_safe_public_err(str(hb_ex))}",
+                )
 
             for _ in range(max(1, int(interval))):
                 if stop_ev.is_set():
@@ -1020,6 +1042,8 @@ class KeepaliveManager:
 
         iid = instance_id or ""
         mid = machine_id or ""
+        import session_heartbeat
+        hb = session_heartbeat.SessionHeartbeat(http)
         self._log(
             "INFO",
             f"HTTP 保活就绪: instance={iid[:20]}, interval={interval}s (non-CMSSZTE)",
@@ -1033,6 +1057,7 @@ class KeepaliveManager:
                 session = desktop_session.DesktopSession(
                     http, iid, mid, ticket=ticket or ""
                 )
+                session.heartbeat = hb
                 ok = session.keepalive_once()
                 if ok:
                     uptime = session.last_uptime or ""
@@ -1049,10 +1074,12 @@ class KeepaliveManager:
                             tok = relogin_fn()
                             if isinstance(tok, str) and tok.strip():
                                 http.set_token(tok.strip())
+                                hb.reset()
                                 self._log("INFO", f"[{current_round}] 已重新登录，重试 HTTP 保活")
                                 session2 = desktop_session.DesktopSession(
                                     http, iid, mid, ticket=ticket or ""
                                 )
+                                session2.heartbeat = hb
                                 ok2 = session2.keepalive_once()
                                 if ok2:
                                     uptime = session2.last_uptime or ""

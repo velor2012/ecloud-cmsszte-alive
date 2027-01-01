@@ -98,6 +98,7 @@ class Endpoint:
     LOGIN_SIM_CODE            = "/login/simVerify"
     LOGIN_SIM_LOGIN_RESULT    = "/login/getSimLoginResult"
     LOGIN_NEW_BY_CODE         = "/login/loginByCode"
+    LOGIN_RECORD_DEVICE_INFO  = "/login/recordDeviceInfo"   # 官方登录后登记 loginUid+intervalTime
     LOGOUT                    = "/login/logout"
 
     # 用户/设备

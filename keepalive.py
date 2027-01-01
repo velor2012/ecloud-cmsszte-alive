@@ -151,15 +151,21 @@ def _brief(obj, limit=120) -> str:
 def run_keepalive_loop(http: EcloudHttpUtil,
                        relogin_fn,
                        interval: int = 300,
-                       max_rounds: int | None = None) -> None:
+                       max_rounds: int | None = None,
+                       official_heartbeat: bool = True) -> None:
     """
     保活主循环。
     :param http: EcloudHttpUtil 实例
     :param relogin_fn: 无参回调，token 失效时调用以重新登录并刷新 http 的 token
     :param interval: 保活间隔（秒），默认 5 分钟
     :param max_rounds: 最多执行多少轮（None=无限）
+    :param official_heartbeat: 每轮附加官方同款账号心跳
+        (recordDeviceInfo + updateSessionStatus)
     """
-    log.info("启动保活循环，间隔 %ds", interval)
+    import session_heartbeat
+
+    hb = session_heartbeat.SessionHeartbeat(http) if official_heartbeat else None
+    log.info("启动保活循环，间隔 %ds（官方账号心跳=%s）", interval, bool(hb))
     rounds = 0
     while max_rounds is None or rounds < max_rounds:
         rounds += 1
@@ -176,6 +182,8 @@ def run_keepalive_loop(http: EcloudHttpUtil,
                 token = relogin_fn()
                 if token:
                     http.set_token(token)
+                    if hb is not None:
+                        hb.reset()
                     log.info("[%d] 重新登录成功，token 已刷新", rounds)
                 else:
                     log.error("[%d] 重新登录失败", rounds)
@@ -185,6 +193,23 @@ def run_keepalive_loop(http: EcloudHttpUtil,
                     "[%d] 本轮请求失败（非 token 错误: %s），跳过重登，下轮重试",
                     rounds, outcome.error or "无详情",
                 )
+            if hb is not None:
+                try:
+                    if not hb.login_uid:
+                        hb.register()
+                        log.info(
+                            "[%d] 官方账号心跳已登记 login_uid_len=%d interval=%ds",
+                            rounds, len(hb.login_uid), hb.interval,
+                        )
+                    hb.beat()
+                    log.info("[%d] 官方账号心跳成功 (updateSessionStatus)", rounds)
+                except EcloudError as e:
+                    log.warning("[%d] 官方账号心跳失败: %s", rounds, e)
+                except Exception as e:  # noqa: BLE001
+                    log.warning(
+                        "[%d] 官方账号心跳异常: %s: %s",
+                        rounds, type(e).__name__, e,
+                    )
         except Exception as e:
             log.exception("[%d] 保活异常: %s", rounds, e)
         if max_rounds is None or rounds < max_rounds:

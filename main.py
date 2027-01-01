@@ -5,6 +5,8 @@ Usage:
   python main.py login          interactive login, save cloud_pc.json
   python main.py keepalive      keepalive loop (default 300s, unlimited)
   python main.py keepalive --interval 300 --rounds 100
+  python main.py session-heartbeat [--rounds N]  official login heartbeat
+                                                (recordDeviceInfo + updateSessionStatus)
   python main.py path-b-keepalive --rounds 1
   python main.py path-b-keepalive --interval 300 --rounds 312 --heart-listen 60
   python main.py path-a-probe --origin-company-code CMSSZTE
@@ -558,6 +560,47 @@ def cmd_keepalive(args):
         return
 
     _run_spice_oracle_entry(args, cfg, client, _relogin)
+
+
+def cmd_session_heartbeat(args):
+    """官方同款账号心跳: /login/recordDeviceInfo + /session/updateSessionStatus。
+
+    复刻客户端 loginUploadStatus: 登录后 recordDeviceInfo 拿 loginUid+intervalTime，
+    之后每 intervalTime 秒发一次 updateSessionStatus。默认使用服务端返回的间隔。
+    """
+    import session_heartbeat
+
+    cfg = load_config()
+    if not cfg.get("access_token"):
+        log.info("no saved token, login first")
+        if not do_login(cfg):
+            sys.exit(1)
+
+    client = build_client(cfg)
+
+    def _relogin():
+        log.info("relogin %s", cfg.get("username"))
+        t = do_login(cfg)
+        if isinstance(t, str) and t.strip():
+            client.set_token(t.strip())
+            return t.strip()
+        return None
+
+    finished = session_heartbeat.run_session_heartbeat_loop(
+        http=client,
+        relogin_fn=_relogin,
+        interval=getattr(args, "interval", None),
+        max_rounds=getattr(args, "rounds", None),
+    )
+    log.info(
+        "session-heartbeat done rounds=%s ok=%s fail=%s interval=%ss last_error=%s",
+        finished.get("rounds"),
+        finished.get("ok_rounds"),
+        finished.get("fail_rounds"),
+        finished.get("interval"),
+        finished.get("last_error") or "-",
+    )
+    sys.exit(0 if finished.get("ok_rounds", 0) > 0 else 1)
 
 
 def cmd_setup(args):
@@ -1354,6 +1397,23 @@ def main():
         help="disable mid-session path_B reconnect (auth ok / heart drop)",
     )
 
+    # 官方同款账号心跳 (recordDeviceInfo + updateSessionStatus)
+    sh = sub.add_parser(
+        "session-heartbeat",
+        help=(
+            "官方同款登录态心跳: /login/recordDeviceInfo → 每 intervalTime 秒 "
+            "/session/updateSessionStatus"
+        ),
+    )
+    sh.add_argument(
+        "--interval", type=int, default=None,
+        help="override server intervalTime seconds (default: use recordDeviceInfo)",
+    )
+    sh.add_argument(
+        "--rounds", type=int, default=None,
+        help="max rounds (default unlimited)",
+    )
+
     # Path B SPICE HEART keepalive (claim=false; public_ecloud only)
     pbk = sub.add_parser(
         "path-b-keepalive",
@@ -1614,6 +1674,7 @@ def main():
 
     try:
         {"login": cmd_login, "keepalive": cmd_keepalive,
+         "session-heartbeat": cmd_session_heartbeat,
          "path-b-keepalive": cmd_path_b_keepalive,
          "desktop-keepalive": cmd_desktop_keepalive,
          "list-desktops": cmd_list_desktops,
